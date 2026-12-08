@@ -5,12 +5,15 @@ const path = require('node:path')
 const { resolveDevElectronCliArgs } = require('./resolve-dev-electron-cli-args.cjs')
 
 const electronArgs = resolveDevElectronCliArgs()
-const electronViteBin = path.join(
-  process.cwd(),
-  'node_modules',
-  '.bin',
-  process.platform === 'win32' ? 'electron-vite.cmd' : 'electron-vite',
-)
+// On Windows, run electron-vite's own JS entry with Node: Node refuses to
+// spawn the .cmd shim without a shell.
+function resolveElectronViteEntry() {
+  const pkgPath = require.resolve('electron-vite/package.json', { paths: [process.cwd()] })
+  return path.join(path.dirname(pkgPath), require(pkgPath).bin['electron-vite'])
+}
+const electronViteBin = process.platform === 'win32'
+  ? resolveElectronViteEntry()
+  : path.join(process.cwd(), 'node_modules', '.bin', 'electron-vite')
 const args = ['dev']
 
 if (electronArgs.length > 0) {
@@ -22,7 +25,10 @@ if (process.env.RADIUS_ELECTRON_VITE_DEV_DRY_RUN === '1') {
   process.exit(0)
 }
 
-const child = spawn(electronViteBin, args, {
+const [command, commandArgs] = process.platform === 'win32'
+  ? [process.execPath, [electronViteBin, ...args]]
+  : [electronViteBin, args]
+const child = spawn(command, commandArgs, {
   stdio: 'inherit',
   // Dev rebuilds must not upload release source maps from a token in .env.
   env: { ...process.env, SENTRY_AUTH_TOKEN: '' },
