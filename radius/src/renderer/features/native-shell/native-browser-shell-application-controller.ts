@@ -1,8 +1,11 @@
 import { rendererTabContentRuntimeService } from '@renderer/features/tabs/runtime/renderer-tab-content-runtime-service'
+import { getMainWindowClient, isMainOwnedWindow } from '@renderer/browser-runtime/window-session'
+import type { BrowserWindowCloseBatchResult } from '@shared/browser-runtime/window-session'
 import { agentTabsOwnershipStore } from '@renderer/features/tabs/agent-tabs/agent-tabs-ownership-store'
 import { controlAgentTab } from '@renderer/features/tabs/agent-tabs/agent-tab-user-control'
 import { rendererOmniboxFocusedSessionService } from '@renderer/features/navigation/services/renderer-omnibox-focused-session-service'
 import { captureSplitPlaceholderCancellation } from '@renderer/features/tabs/runtime/renderer-split-placeholder'
+import { nativeWindowListsTab } from '@renderer/features/tabs/runtime/tab-close-diagnostics'
 import {
   getWindowRendererOmniboxWindowController,
   type RendererOmniboxWindowController,
@@ -592,6 +595,10 @@ export class NativeBrowserShellApplicationController {
           rendererOmniboxFocusedSessionService.requestFocus(tabId)
         },
         openNewTabSearch: this.openNewTabSearch,
+        nativeListsTab: (tabId) => nativeWindowListsTab(() => {
+          if (!window.webContents) throw new Error('Native WebContents namespace is unavailable')
+          return window.webContents.getCurrentWindowSnapshot()
+        }, tabId),
         hoverTab: (hoverIntent) => this.services.hoverCard.hover(hoverIntent),
         leaveTab: (leaveIntent) => this.services.hoverCard.leave(leaveIntent),
         openGroupContextMenu: (menuIntent) => this.services.contextMenu.openGroup(menuIntent),
@@ -753,6 +760,15 @@ export class NativeBrowserShellApplicationController {
     sourceNativeRevision,
   ) => {
     const { actions } = this.currentRuntimeBinding()
+    if (isMainOwnedWindow()) {
+      const result = await getMainWindowClient().execute({ type: 'capability', capability: 'tabs', command: 'clear',
+        argument: { expectedRevision: sourceNativeRevision } }) as BrowserWindowCloseBatchResult
+      const cancelled = result.blockedTabIds.some(id => result.results[id]?.reason === 'beforeunload-cancelled')
+      const failures = result.blockedTabIds.map(id => result.results[id]?.reason ?? 'unknown-close-failure')
+        .filter(reason => reason !== 'beforeunload-cancelled' && !(cancelled && reason === 'batch-aborted'))
+      if (failures.length) throw Error(`Some tabs were not closed (${[...new Set(failures)].join(', ')}).`)
+      return { acceptedRevision: result.acceptedRevision, acceptedLayoutRevision: result.acceptedLayoutRevision }
+    }
     const clearableTabIds = nativeBrowserShellClearableTabIds(actions.tabs, actions.tabGroups)
     if (clearableTabIds.length === 0) return null
     const result = await actions.closeTabs(clearableTabIds, {
@@ -760,9 +776,10 @@ export class NativeBrowserShellApplicationController {
       expectedRevision: sourceNativeRevision,
     })
     if (!result) throw new Error('Clear tabs could not complete. Please try again.')
+    const cancelled = result.blockedTabIds.some(id => result.results[id]?.reason === 'beforeunload-cancelled')
     const failures = result.blockedTabIds
       .map((id) => result.results[id]?.reason ?? 'unknown-close-failure')
-      .filter((reason) => reason !== 'beforeunload-cancelled')
+      .filter((reason) => reason !== 'beforeunload-cancelled' && !(cancelled && reason === 'batch-aborted'))
     if (failures.length > 0) {
       // Keep the actual engine rejection visible for diagnostics. Do not
       // retry stale commands or treat user cancellation as an application error.

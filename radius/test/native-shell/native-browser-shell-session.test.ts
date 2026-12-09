@@ -21,6 +21,7 @@ import {
   type NativeTabCloseFailure,
 } from '../../src/renderer/features/native-shell/native-tab-close-failure.ts'
 import {
+  nativeWindowListsTab,
   rendererTabCloseDiagnostics,
   readNativeCloseDiagnostics,
   TabCloseDiagnostics,
@@ -104,7 +105,7 @@ function makeState(
 function makeIntent(
   commandId: string,
   revisions: { workspace?: number; native?: number; layout?: number } = {},
-): NativeBrowserShellIntent {
+): NativeBrowserShellIntent & { action: 'new-tab' } {
   return {
     protocolVersion: NATIVE_BROWSER_SHELL_PROTOCOL_VERSION,
     commandId,
@@ -199,7 +200,7 @@ test('both sidebar close routes report every acknowledged rejection in one Sentr
   for (let index = 0; index < 4; index++) {
     transport.emit(index % 2 === 0
       ? { ...makeIntent(`close-${index}`), action: 'close-tab', tabId: 2 }
-      : { ...makeIntent(`close-${index}`), action: 'tab-command', command: 'close', tabId: 2, value: null })
+      : { ...makeIntent(`close-${index}`), action: 'tab-command', command: 'close', tabId: 2 })
     await flushPromises()
   }
   assert.equal(transport.closeFailures.length, 4)
@@ -975,6 +976,25 @@ test('renderer-window controller replaces the session only when shell identity c
   controller.stop()
 })
 
+test('core-to-Radius adapter handoff keeps the shell and cannot regress its presentation revision', async () => {
+  const transport = new FakeNativeBrowserShellTransport()
+  const controller = new NativeBrowserShellSessionController(transport)
+  const binding = {
+    state: makeState({ revision: 50 }),
+    onIntent: async () => ({ status: 'accepted' as const, acceptedRevision: null, acceptedLayoutRevision: null, message: null }),
+    onUnavailable: () => assert.fail('adapter handoff must not detach the shell'),
+  }
+  controller.update(binding)
+  await flushPromises()
+  controller.update({ ...binding, state: makeState({ revision: 1, profileName: 'Radius services attached' }) })
+  await controller.flush()
+  assert.equal(transport.shownStates.length, 1)
+  assert.equal(transport.updatedStates.at(-1)?.revision, 50)
+  assert.equal(transport.updatedStates.at(-1)?.profileName, 'Radius services attached')
+  assert.deepEqual(transport.hiddenShellIds, [])
+  controller.stop()
+})
+
 
 test('cancelled beforeunload closes resolve sidebar commands without a red failure or mutation', async () => {
   const transport = new FakeNativeBrowserShellTransport()
@@ -1011,4 +1031,62 @@ test('cancelled beforeunload closes resolve sidebar commands without a red failu
   assert.equal(state.nativeRevision, 2)
   assert.equal(state.nativeLayoutRevision, 3)
   session.stop()
+})
+
+async function closeTabUnknownToRenderer(nativeListsTab: (tabId: number) => boolean | null) {
+  const transport = new FakeNativeBrowserShellTransport()
+  const state = makeState({ tabs: [] })
+  const session = new NativeBrowserShellSession(transport, {
+    shellId: state.shellId,
+    getState: () => state,
+    onIntent: (intent) => dispatchNativeBrowserShellIntent({
+      intent, state,
+      actions: {
+        tabs: [],
+        removeTab: () => assert.fail('a tab the renderer does not list must not be closed again'),
+      } as unknown as NativeBrowserShellCommandActions,
+      effects: { nativeListsTab } as unknown as NativeBrowserShellIntentEffects,
+    }),
+    onUnavailable: () => assert.fail('unexpected unavailable'),
+  })
+  session.start()
+  transport.emit({ ...makeIntent('close-unknown'), action: 'close-tab', tabId: 42 })
+  await flushPromises()
+  session.stop()
+  return transport
+}
+
+test('closing a tab the fork no longer lists is a no-op, not a failure', async () => {
+  const asked: number[] = []
+  const transport = await closeTabUnknownToRenderer((tabId) => { asked.push(tabId); return false })
+  assert.deepEqual(asked, [42])
+  assert.equal(transport.acknowledgements.length, 1)
+  assert.equal(transport.acknowledgements[0]?.status, 'accepted')
+  assert.equal(transport.acknowledgements[0]?.message, null)
+  assert.equal(transport.closeFailures.length, 0, 'no failure reported for an already-closed tab')
+})
+
+test('closing a tab the fork still lists but the renderer lost is still reported', async () => {
+  const transport = await closeTabUnknownToRenderer(() => true)
+  assert.equal(transport.acknowledgements.length, 1)
+  assert.equal(transport.acknowledgements[0]?.status, 'rejected')
+  assert.equal(transport.acknowledgements[0]?.message, 'The requested tab no longer exists.')
+  assert.equal(transport.closeFailures.length, 1, 'a tab the renderer lost track of is a real failure')
+})
+
+test('closing a tab the renderer does not list is still reported when the fork cannot answer', async () => {
+  const transport = await closeTabUnknownToRenderer(() => null)
+  assert.equal(transport.acknowledgements[0]?.status, 'rejected')
+  assert.equal(transport.closeFailures.length, 1, 'an unreadable tab strip cannot prove the tab is gone')
+})
+
+test('the fork tab-strip read proves absence only from a complete id list', () => {
+  const snapshot = (ids: number[], membershipComplete: boolean) => (
+    () => ({ ids, membershipComplete }) as BrowserShellElectronWebContentsCurrentWindowSnapshot
+  )
+  assert.equal(nativeWindowListsTab(snapshot([1, 42], true), 42), true)
+  assert.equal(nativeWindowListsTab(snapshot([1, 42], false), 42), true)
+  assert.equal(nativeWindowListsTab(snapshot([1], true), 42), false)
+  assert.equal(nativeWindowListsTab(snapshot([1], false), 42), null)
+  assert.equal(nativeWindowListsTab(() => { throw new Error('no namespace') }, 42), null)
 })
