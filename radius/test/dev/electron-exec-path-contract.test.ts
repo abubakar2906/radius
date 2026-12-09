@@ -22,7 +22,8 @@ electronSourceTest('Radius dev forces electron-vite to use the Radius Electron f
   const devScript = [
     packageJson.scripts?.dev ?? '',
     await readFile(join(radiusRoot, 'scripts/run-dev.cjs'), 'utf8'),
-  ].join('\n')  const devRunner = await readFile(devElectronViteRunnerPath, 'utf8')
+  ].join('\n')
+  const devRunner = await readFile(devElectronViteRunnerPath, 'utf8')
   const builderConfig = await readFile(join(radiusRoot, 'electron-builder.yml'), 'utf8')
   const makefile = await readFile(join(radiusRoot, '..', 'Makefile'), 'utf8')
   const electronForkRoot = join(radiusRoot, '..', 'electron-dev', 'src', 'electron')
