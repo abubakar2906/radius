@@ -95,8 +95,12 @@ function exitWithChildSignal(signal) {
   process.kill(process.pid, signal)
 }
 
-process.once('SIGINT', handleSigint)
-process.once('SIGTERM', handleSigterm)
+// Keep listening after the first signal. A terminal Ctrl+C reaches this runner
+// more than once (the foreground process group, plus the forward from its
+// parent); `once` would restore the default disposition and let the repeat kill
+// the runner before the child tree has closed.
+process.on('SIGINT', handleSigint)
+process.on('SIGTERM', handleSigterm)
 
 child.on('exit', (code, signal) => {
   if (shutdownSignal) {
